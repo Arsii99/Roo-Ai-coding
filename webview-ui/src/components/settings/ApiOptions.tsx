@@ -100,6 +100,7 @@ import {
 	VercelAiGateway,
 	DeepInfra,
 	MiniMax,
+	WatsonxAI,
 } from "./providers"
 
 import { MODELS_BY_PROVIDER, PROVIDERS } from "./constants"
@@ -246,6 +247,8 @@ const ApiOptions = ({
 				selectedProvider === "roo"
 			) {
 				vscode.postMessage({ type: "requestRouterModels" })
+			} else if (selectedProvider === "ibm-watsonx") {
+				vscode.postMessage({ type: "requestWatsonxModels" })
 			}
 		},
 		250,
@@ -260,6 +263,13 @@ const ApiOptions = ({
 			apiConfiguration?.litellmApiKey,
 			apiConfiguration?.deepInfraApiKey,
 			apiConfiguration?.deepInfraBaseUrl,
+			apiConfiguration.watsonxPlatform,
+			apiConfiguration.watsonxApiKey,
+			apiConfiguration.watsonxProjectId,
+			apiConfiguration.watsonxBaseUrl,
+			apiConfiguration.watsonxAuthType,
+			apiConfiguration.watsonxUsername,
+			apiConfiguration.watsonxPassword,
 			customHeaders,
 		],
 	)
@@ -376,6 +386,7 @@ const ApiOptions = ({
 				openai: { field: "openAiModelId" },
 				ollama: { field: "ollamaModelId" },
 				lmstudio: { field: "lmStudioModelId" },
+				"ibm-watsonx": { field: "watsonxModelId" },
 			}
 
 			const config = PROVIDER_MODEL_CONFIG[value]
@@ -774,10 +785,20 @@ const ApiOptions = ({
 				<Featherless apiConfiguration={apiConfiguration} setApiConfigurationField={setApiConfigurationField} />
 			)}
 
-			{/* Skip generic model picker for claude-code/openai-codex since they have their own model pickers */}
+			{selectedProvider === "ibm-watsonx" && (
+				<WatsonxAI
+					apiConfiguration={apiConfiguration}
+					setApiConfigurationField={setApiConfigurationField}
+					organizationAllowList={organizationAllowList}
+					modelValidationError={modelValidationError}
+				/>
+			)}
+
+			{/* Skip generic model picker for claude-code/openai-codex/ibm-watsonx since they have their own model pickers */}
 			{selectedProviderModels.length > 0 &&
 				selectedProvider !== "claude-code" &&
-				selectedProvider !== "openai-codex" && (
+				selectedProvider !== "openai-codex" &&
+				selectedProvider !== "ibm-watsonx" && (
 					<>
 						<div>
 							<label className="block font-medium mb-1">{t("settings:providers.model")}</label>

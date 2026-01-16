@@ -86,6 +86,8 @@ export class ProfileValidator {
 				return profile.ioIntelligenceModelId
 			case "deepinfra":
 				return profile.deepInfraModelId
+			case "ibm-watsonx":
+				return profile.watsonxModelId
 			case "fake-ai":
 			default:
 				return undefined

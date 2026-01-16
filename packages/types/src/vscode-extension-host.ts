@@ -43,6 +43,7 @@ export interface ExtensionMessage {
 		| "lmStudioModels"
 		| "vsCodeLmModels"
 		| "huggingFaceModels"
+		| "watsonxModels"
 		| "vsCodeLmApiAvailable"
 		| "updatePrompt"
 		| "systemPrompt"
@@ -143,6 +144,7 @@ export interface ExtensionMessage {
 			}
 		}>
 	}>
+	watsonxModels?: ModelRecord
 	mcpServers?: McpServer[]
 	commits?: GitCommit[]
 	listApiConfig?: ProviderSettingsEntry[]
@@ -398,6 +400,7 @@ export interface WebviewMessage {
 		| "requestRooCreditBalance"
 		| "requestVsCodeLmModels"
 		| "requestHuggingFaceModels"
+		| "requestWatsonxModels"
 		| "openImage"
 		| "saveImage"
 		| "openFile"
