@@ -8,9 +8,20 @@ import {
 	MCP_TOOL_SEPARATOR,
 	MCP_TOOL_PREFIX,
 	HYPHEN_ENCODING,
+	MAX_TOOL_NAME_LENGTH,
+	HASH_SUFFIX_LENGTH,
+	clearEncodedNameCache,
+	computeHashSuffix,
+	findToolByEncodedMcpName,
+	hasHashSuffix,
 } from "../mcp-name"
 
 describe("mcp-name utilities", () => {
+	// Clear the cache before each test to ensure isolation
+	beforeEach(() => {
+		clearEncodedNameCache()
+	})
+
 	describe("constants", () => {
 		it("should have correct separator and prefix", () => {
 			expect(MCP_TOOL_SEPARATOR).toBe("--")
@@ -19,6 +30,14 @@ describe("mcp-name utilities", () => {
 
 		it("should have correct hyphen encoding", () => {
 			expect(HYPHEN_ENCODING).toBe("___")
+		})
+
+		it("should have correct max tool name length", () => {
+			expect(MAX_TOOL_NAME_LENGTH).toBe(128)
+		})
+
+		it("should have correct hash suffix length", () => {
+			expect(HASH_SUFFIX_LENGTH).toBe(8)
 		})
 	})
 
@@ -146,12 +165,52 @@ describe("mcp-name utilities", () => {
 			expect(buildMcpToolName("server@name", "tool!name")).toBe("mcp--servername--toolname")
 		})
 
-		it("should truncate long names to 64 characters", () => {
-			const longServer = "a".repeat(50)
-			const longTool = "b".repeat(50)
+		it("should truncate long names to 128 characters with hash suffix", () => {
+			const longServer = "a".repeat(80)
+			const longTool = "b".repeat(80)
 			const result = buildMcpToolName(longServer, longTool)
-			expect(result.length).toBeLessThanOrEqual(64)
+			expect(result.length).toBeLessThanOrEqual(128)
+			expect(result.length).toBe(128)
 			expect(result.startsWith("mcp--")).toBe(true)
+			// Should end with underscore + 8 char hash suffix
+			expect(result).toMatch(/_[a-f0-9]{8}$/)
+		})
+
+		it("should use hash suffix for long names and cache them", () => {
+			const longServer = "a".repeat(80)
+			const longTool = "b".repeat(80)
+			const result = buildMcpToolName(longServer, longTool)
+
+			// The shortened name should be deterministic
+			expect(result.length).toBe(128)
+			expect(result).toMatch(/_[a-f0-9]{8}$/)
+
+			// Building again should return the same result (from cache)
+			const result2 = buildMcpToolName(longServer, longTool)
+			expect(result2).toBe(result)
+		})
+
+		it("should produce deterministic hash suffixes", () => {
+			const longServer = "a".repeat(80)
+			const longTool = "b".repeat(80)
+			// Build the same name twice with cache cleared between
+			clearEncodedNameCache()
+			const result1 = buildMcpToolName(longServer, longTool)
+			clearEncodedNameCache()
+			const result2 = buildMcpToolName(longServer, longTool)
+			// Should produce identical results
+			expect(result1).toBe(result2)
+		})
+
+		it("should produce unique hash suffixes for different tools", () => {
+			const longServer = "a".repeat(80)
+			const result1 = buildMcpToolName(longServer, "tool1_" + "x".repeat(70))
+			const result2 = buildMcpToolName(longServer, "tool2_" + "y".repeat(70))
+			// Both should be truncated
+			expect(result1.length).toBe(128)
+			expect(result2.length).toBe(128)
+			// Should have different hash suffixes
+			expect(result1).not.toBe(result2)
 		})
 
 		it("should handle names starting with numbers", () => {
@@ -345,6 +404,156 @@ describe("mcp-name utilities", () => {
 				serverName: "server",
 				toolName: "get-user-profile",
 			})
+		})
+	})
+
+	describe("computeHashSuffix", () => {
+		it("should compute deterministic hash for the same inputs", () => {
+			const hash1 = computeHashSuffix("server", "tool")
+			const hash2 = computeHashSuffix("server", "tool")
+			expect(hash1).toBe(hash2)
+		})
+
+		it("should return 8-character hex string", () => {
+			const hash = computeHashSuffix("server", "tool")
+			expect(hash).toHaveLength(8)
+			expect(hash).toMatch(/^[a-f0-9]{8}$/)
+		})
+
+		it("should produce different hashes for different inputs", () => {
+			const hash1 = computeHashSuffix("server1", "tool")
+			const hash2 = computeHashSuffix("server2", "tool")
+			expect(hash1).not.toBe(hash2)
+		})
+	})
+
+	describe("hash suffix roundtrip - fixes issue #10766", () => {
+		it("should work correctly when names do not need truncation", () => {
+			// Short names that don't need truncation
+			const serverName = "server"
+			const toolName = "get-data"
+
+			const builtName = buildMcpToolName(serverName, toolName)
+
+			// Should NOT have hash suffix
+			expect(builtName).toBe("mcp--server--get___data")
+			expect(builtName.length).toBeLessThan(128)
+
+			// Normal decode path should work
+			const parsed = parseMcpToolName(builtName)
+			expect(parsed).toEqual({
+				serverName: "server",
+				toolName: "get-data", // Hyphen decoded from ___
+			})
+		})
+
+		it("should find tool by encoded name comparison for shortened names", () => {
+			// This is the new approach: instead of registry, compare encoded names
+			const serverName = "abcdefghij-kl-mnop-qrs-tuv-with-extra-long-suffix-to-exceed-limit"
+			const toolName = "wxyz-abcd-efghijk-lmno-plus-additional-long-suffix-here"
+
+			// Build the encoded tool name
+			const encodedName = buildMcpToolName(serverName, toolName)
+
+			// Should be truncated to 128 chars with hash suffix
+			expect(encodedName.length).toBe(128)
+			expect(encodedName).toMatch(/_[a-f0-9]{8}$/)
+
+			// The new approach: use findToolByEncodedMcpName to find the matching tool
+			const availableTools = [toolName, "other-tool", "another-tool"]
+			const foundTool = findToolByEncodedMcpName(serverName, encodedName, availableTools)
+			expect(foundTool).toBe(toolName)
+		})
+
+		it("should not find tool when none matches the encoded name", () => {
+			const serverName = "server"
+			const encodedName = "mcp--server--nonexistent_tool_a1b2c3d4"
+
+			const availableTools = ["tool1", "tool2", "tool3"]
+			const foundTool = findToolByEncodedMcpName(serverName, encodedName, availableTools)
+			expect(foundTool).toBeNull()
+		})
+	})
+
+	describe("findToolByEncodedMcpName", () => {
+		it("should find tool by exact encoded name match", () => {
+			const serverName = "myserver"
+			const toolName = "get-data"
+			const encodedName = buildMcpToolName(serverName, toolName)
+
+			const availableTools = ["other-tool", "get-data", "another-tool"]
+			const foundTool = findToolByEncodedMcpName(serverName, encodedName, availableTools)
+			expect(foundTool).toBe("get-data")
+		})
+
+		it("should find tool for shortened names with hash suffix", () => {
+			const serverName = "a".repeat(80)
+			const toolName = "b".repeat(80) + "-hyphen"
+			const encodedName = buildMcpToolName(serverName, toolName)
+
+			// The encoded name should have a hash suffix
+			expect(hasHashSuffix(encodedName)).toBe(true)
+
+			const availableTools = ["other-tool", toolName, "another-tool"]
+			const foundTool = findToolByEncodedMcpName(serverName, encodedName, availableTools)
+			expect(foundTool).toBe(toolName)
+		})
+
+		it("should return null when no tool matches", () => {
+			const serverName = "server"
+			const encodedName = buildMcpToolName(serverName, "nonexistent")
+
+			const availableTools = ["tool1", "tool2"]
+			const foundTool = findToolByEncodedMcpName(serverName, encodedName, availableTools)
+			expect(foundTool).toBeNull()
+		})
+
+		it("should handle empty available tools list", () => {
+			const serverName = "server"
+			const encodedName = buildMcpToolName(serverName, "tool")
+
+			const foundTool = findToolByEncodedMcpName(serverName, encodedName, [])
+			expect(foundTool).toBeNull()
+		})
+	})
+
+	describe("hasHashSuffix", () => {
+		it("should return true for names with hash suffix", () => {
+			expect(hasHashSuffix("mcp--server--tool_a1b2c3d4")).toBe(true)
+			expect(hasHashSuffix("mcp--server--tool_12345678")).toBe(true)
+			expect(hasHashSuffix("mcp--server--tool_abcdef00")).toBe(true)
+		})
+
+		it("should return false for names without hash suffix", () => {
+			expect(hasHashSuffix("mcp--server--tool")).toBe(false)
+			expect(hasHashSuffix("mcp--server--tool_name")).toBe(false)
+			expect(hasHashSuffix("mcp--server--tool___name")).toBe(false)
+		})
+
+		it("should return false for names with partial hash patterns", () => {
+			// Not enough hex chars
+			expect(hasHashSuffix("mcp--server--tool_abc")).toBe(false)
+			// No underscore before hash
+			expect(hasHashSuffix("mcp--server--toola1b2c3d4")).toBe(false)
+		})
+	})
+
+	describe("clearEncodedNameCache", () => {
+		it("should clear the encoded name cache", () => {
+			// Build some names to populate cache
+			const longServer = "a".repeat(80)
+			const longTool = "b".repeat(80)
+			buildMcpToolName(longServer, longTool)
+			buildMcpToolName("server", "tool")
+
+			// Clear the cache
+			clearEncodedNameCache()
+
+			// Verify cache is cleared by checking that rebuilding takes the same path
+			// (we can't directly access the cache, but the function should work)
+			const result = buildMcpToolName(longServer, longTool)
+			expect(result.length).toBe(128)
+			expect(result).toMatch(/_[a-f0-9]{8}$/)
 		})
 	})
 })

@@ -3,6 +3,8 @@
  * API function name requirements across all providers.
  */
 
+import * as crypto from "crypto"
+
 /**
  * Separator used between MCP prefix, server name, and tool name.
  * We use "--" (double hyphen) because:
@@ -29,6 +31,78 @@ export const MCP_TOOL_PREFIX = "mcp"
  * we can decode them back to hyphens when parsing the tool name.
  */
 export const HYPHEN_ENCODING = "___"
+
+/**
+ * Maximum length for tool names (MCP spec limit).
+ * See: https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool-names
+ */
+export const MAX_TOOL_NAME_LENGTH = 128
+
+/**
+ * Length of hash suffix used when truncation is needed.
+ * Using 8 characters from base36 gives us ~2.8 trillion combinations,
+ * which is more than enough to avoid collisions.
+ */
+export const HASH_SUFFIX_LENGTH = 8
+
+/**
+ * LRU cache for encoded tool names.
+ * Maps "serverName:toolName" to the encoded MCP tool name.
+ * This avoids recomputing hash suffixes for frequently used tools.
+ */
+const ENCODED_NAME_CACHE_SIZE = 100
+const encodedNameCache = new Map<string, string>()
+
+/**
+ * Get an encoded name from the LRU cache, updating recency.
+ */
+function getCachedEncodedName(key: string): string | undefined {
+	const value = encodedNameCache.get(key)
+	if (value !== undefined) {
+		// Move to end (most recently used) by deleting and re-adding
+		encodedNameCache.delete(key)
+		encodedNameCache.set(key, value)
+	}
+	return value
+}
+
+/**
+ * Set an encoded name in the LRU cache, evicting oldest if needed.
+ */
+function setCachedEncodedName(key: string, value: string): void {
+	if (encodedNameCache.has(key)) {
+		encodedNameCache.delete(key)
+	} else if (encodedNameCache.size >= ENCODED_NAME_CACHE_SIZE) {
+		// Evict the oldest entry (first in iteration order)
+		const oldestKey = encodedNameCache.keys().next().value
+		if (oldestKey) {
+			encodedNameCache.delete(oldestKey)
+		}
+	}
+	encodedNameCache.set(key, value)
+}
+
+/**
+ * Clear the encoded name cache.
+ * Exported for testing purposes.
+ */
+export function clearEncodedNameCache(): void {
+	encodedNameCache.clear()
+}
+
+/**
+ * Compute a deterministic hash suffix for a given server and tool name combination.
+ * Uses the original (not encoded) names to ensure consistency.
+ *
+ * @param serverName - The original server name (before sanitization)
+ * @param toolName - The original tool name (before sanitization)
+ * @returns An 8-character alphanumeric hash suffix
+ */
+export function computeHashSuffix(serverName: string, toolName: string): string {
+	const hash = crypto.createHash("sha256").update(`${serverName}:${toolName}`).digest("hex")
+	// Use first 8 hex characters for the suffix
+	return hash.slice(0, HASH_SUFFIX_LENGTH)
+}
 
 /**
  * Normalize an MCP tool name by converting underscore separators back to hyphens.
@@ -118,25 +192,48 @@ export function sanitizeMcpName(name: string): string {
  * Build a full MCP tool function name from server and tool names.
  * The format is: mcp--{sanitized_server_name}--{sanitized_tool_name}
  *
- * The total length is capped at 64 characters to conform to API limits.
+ * The total length is capped at 128 characters per MCP spec.
+ * When truncation is needed, a hash suffix is appended to preserve uniqueness.
+ * The result is cached for efficient repeated lookups.
  *
  * @param serverName - The MCP server name
  * @param toolName - The tool name
  * @returns A sanitized function name in the format mcp--serverName--toolName
  */
 export function buildMcpToolName(serverName: string, toolName: string): string {
+	// Check cache first
+	const cacheKey = `${serverName}:${toolName}`
+	const cached = getCachedEncodedName(cacheKey)
+	if (cached !== undefined) {
+		return cached
+	}
+
 	const sanitizedServer = sanitizeMcpName(serverName)
 	const sanitizedTool = sanitizeMcpName(toolName)
 
 	// Build the full name: mcp--{server}--{tool}
 	const fullName = `${MCP_TOOL_PREFIX}${MCP_TOOL_SEPARATOR}${sanitizedServer}${MCP_TOOL_SEPARATOR}${sanitizedTool}`
 
-	// Truncate if necessary (max 64 chars for Gemini)
-	if (fullName.length > 64) {
-		return fullName.slice(0, 64)
+	// If within limit, cache and return
+	if (fullName.length <= MAX_TOOL_NAME_LENGTH) {
+		setCachedEncodedName(cacheKey, fullName)
+		return fullName
 	}
 
-	return fullName
+	// Need to truncate: use hash suffix to preserve uniqueness
+	// Format: truncated_name_HASHSUFFIX (underscore + 8 hex chars = 9 chars for suffix)
+	const hashSuffix = computeHashSuffix(serverName, toolName)
+	const suffixWithSeparator = `_${hashSuffix}` // "_" + 8 chars = 9 chars
+	const maxTruncatedLength = MAX_TOOL_NAME_LENGTH - suffixWithSeparator.length // 128 - 9 = 119
+
+	// Truncate the full name and append hash suffix
+	const truncatedBase = fullName.slice(0, maxTruncatedLength)
+	const shortenedName = `${truncatedBase}${suffixWithSeparator}`
+
+	// Cache the result
+	setCachedEncodedName(cacheKey, shortenedName)
+
+	return shortenedName
 }
 
 /**
@@ -154,6 +251,10 @@ export function decodeMcpName(sanitizedName: string): string {
  * Parse an MCP tool function name back into server and tool names.
  * This handles sanitized names by splitting on the "--" separator
  * and decoding triple underscores back to hyphens.
+ *
+ * Note: For shortened names (those with hash suffixes), this function
+ * returns the parsed names which may be truncated. Use findToolByEncodedMcpName()
+ * to find the correct original tool name by comparing encoded names.
  *
  * @param mcpToolName - The full MCP tool name (e.g., "mcp--weather--get_forecast")
  * @returns An object with serverName and toolName, or null if parsing fails
@@ -185,4 +286,41 @@ export function parseMcpToolName(mcpToolName: string): { serverName: string; too
 		serverName: decodeMcpName(serverName),
 		toolName: decodeMcpName(toolName),
 	}
+}
+
+/**
+ * Find a tool by comparing encoded MCP names.
+ * This is used when the model returns a shortened name with a hash suffix.
+ * Instead of using a registry, we compare by encoding each available tool name
+ * and checking if it matches the encoded name from the model.
+ *
+ * @param serverName - The original server name (decoded)
+ * @param encodedMcpName - The full encoded MCP tool name returned by the model
+ * @param availableToolNames - List of available tool names on the server
+ * @returns The matching original tool name, or null if not found
+ */
+export function findToolByEncodedMcpName(
+	serverName: string,
+	encodedMcpName: string,
+	availableToolNames: string[],
+): string | null {
+	for (const toolName of availableToolNames) {
+		const encoded = buildMcpToolName(serverName, toolName)
+		if (encoded === encodedMcpName) {
+			return toolName
+		}
+	}
+	return null
+}
+
+/**
+ * Check if an MCP tool name appears to be a shortened name with a hash suffix.
+ * Shortened names have the pattern: ...._XXXXXXXX where X is a hex character.
+ *
+ * @param mcpToolName - The MCP tool name to check
+ * @returns true if the name appears to have a hash suffix
+ */
+export function hasHashSuffix(mcpToolName: string): boolean {
+	// Check for pattern: ends with underscore + 8 hex characters
+	return /_.{8}$/.test(mcpToolName) && /[a-f0-9]{8}$/.test(mcpToolName)
 }
